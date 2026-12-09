@@ -208,3 +208,68 @@ test('broker reports a real early exit with the helper exit code when readable',
   assert.ok(s.includes('$observed.HasExited'), 'the real exit code must be read when the handle allows it');
   assert.ok(s.includes("$childCode='unknown'"), 'an unreadable handle must be reported as unknown, not invented');
 });
+
+// PowerShell 7 lives beside, not inside, the in-box host. These tests pin the
+// handoff to a host that exists and to an ACL API the running edition really has.
+const pwsh7 = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe');
+const hasPwsh7 = process.platform === 'win32' && fs.existsSync(pwsh7);
+
+test('broker resolves a PowerShell host that exists instead of trusting $PSHOME', () => {
+  const s = capturedBroker();
+  assert.ok(
+    s.includes('$hosts=@(') && s.includes('Get-Command pwsh.exe'),
+    'the broker must build a host list instead of using $PSHOME alone',
+  );
+  assert.ok(
+    !s.includes("$exe=Join-Path $PSHOME 'powershell.exe'"),
+    'a PS7 $PSHOME has no powershell.exe, so it cannot be the only host',
+  );
+});
+
+test('helper writes state under PowerShell 7 past an existing starting file', { skip: !hasPwsh7 }, () => {
+  const f = fixture();
+  const state = f.asar + '.purge-handoff.json';
+  const token = 'ps7-acl-test';
+  try {
+    // Every attempt leaves this file behind before the helper runs, so the
+    // second write always hits the destination-DACL branch.
+    fs.writeFileSync(state, JSON.stringify({ token, pid: 0, phase: 'starting' }));
+    const scriptFile = path.join(f.root, 'handoff.ps1');
+    fs.writeFileSync(scriptFile, script);
+    const run = spawnSync(pwsh7, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFile,
+      '-ExePath', path.join(f.root, 'holder.exe'), '-AsarPath', f.asar, '-StatePath', state,
+      '-Token', token, '-TimeoutSeconds', '5', '-PollMilliseconds', '100'], { encoding: 'utf8', timeout: 30000 });
+    const saved = readWindowsAsarHandoff(f.asar);
+    // Any verdict proves Save-State got past the destination-DACL branch; a
+    // thrown ACL call leaves the seeded 'starting' untouched.
+    assert.notEqual(saved?.phase, 'starting', 'the helper must record a verdict instead of dying on the ACL call: ' + (run.stderr || ''));
+    assert.ok(['complete', 'failed'].includes(saved?.phase), 'unexpected phase: ' + saved?.phase);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('broker launched by PowerShell 7 still starts the helper', { skip: !hasPwsh7 }, () => {
+  const f = fixture();
+  fs.rmSync(path.join(f.root, 'app'), { recursive: true, force: true });
+  try {
+    const child = new EventEmitter();
+    child.unref = () => {};
+    let broker = '';
+    scheduleWindowsAsarHandoff({ exe: path.join(f.root, 'holder.exe'), asar: f.asar }, {
+      spawn(command, args) {
+        broker = Buffer.from(args[args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
+        return child;
+      },
+    });
+    const brokerFile = path.join(f.root, 'broker.ps1');
+    fs.writeFileSync(brokerFile, broker);
+    const run = spawnSync(pwsh7, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', brokerFile],
+      { encoding: 'utf8', timeout: 30000 });
+    const log = String(run.stdout || '') + String(run.stderr || '');
+    assert.match(log, /(WMI\.Create return=0|Start-Process) child_pid=\d+/, 'the resolved host must exist, not fail with a missing file: ' + log);
+    assert.equal(readWindowsAsarHandoff(f.asar)?.phase, 'failed', 'the helper must reach its own verdict');
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
